@@ -4,16 +4,19 @@ import os
 import re
 import sys
 import tomllib
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
+from time import sleep
 from typing import Any, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 import markdown
 from google import genai
+from google.genai import types
+from google.genai.errors import APIError
 
 from activity_digest.ai import (
     run_stage1_inspector,
@@ -159,6 +162,39 @@ def resolve_model(config: dict[str, Any], stage_key: str | None = None) -> str:
     )
 
 
+def generate_stage(
+    config: dict[str, Any], stage: int, generate: Callable[[str], str]
+) -> str:
+    settings = config.get("gemini", {})
+    primary = resolve_model(config, f"stage{stage}_model")
+    backups: list[Any] = settings.get("fallback_models", [])
+    retries = settings.get("retry_count", 0)
+    delay = settings.get("retry_delay_seconds", 30)
+    if type(retries) is not int or retries < 0:
+        raise ValueError("retry_count must be a non-negative integer")
+    if type(delay) is not int or delay < 1:
+        raise ValueError("retry_delay_seconds must be a positive integer")
+    if type(backups) is not list or not all(
+        isinstance(name, str) and name.strip() == name and name for name in backups
+    ):
+        raise ValueError("fallback_models must be a list of model names")
+
+    models = list(dict.fromkeys([primary, *backups]))
+    for model in models:
+        for attempt in range(retries + 1):
+            logger.info("Stage %d model=%s attempt=%d", stage, model, attempt + 1)
+            try:
+                return generate(model)
+            except APIError as exc:
+                if exc.code != 503:
+                    raise
+                if attempt < retries:
+                    sleep(delay)
+                elif model == models[-1]:
+                    raise
+    raise RuntimeError("No Gemini model configured")
+
+
 def format_article_title(start_dt: datetime, end_dt: datetime) -> str:
     return f"{start_dt:%Y-%m-%d}〜{end_dt:%Y-%m-%d}の活動記録"
 
@@ -288,12 +324,22 @@ def run_pipeline(
 
     prompt_config = config.get("prompts", {})
     with pipeline_stage("stage1-inspector"):
-        ai_client = genai_client or genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
-        material = run_stage1_inspector(
-            ai_client,
-            resolve_model(config, "stage1_model"),
-            documents,
-            prompt_path=prompt_config.get("inspector", "prompts/inspector.md"),
+        ai_client = genai_client or genai.Client(
+            api_key=os.getenv("GEMINI_API_KEY"),
+            # SDK とパイプラインの二重リトライを避ける。
+            http_options=types.HttpOptions(
+                retry_options=types.HttpRetryOptions(attempts=1)
+            ),
+        )
+        material = generate_stage(
+            config,
+            1,
+            lambda model: run_stage1_inspector(
+                ai_client,
+                model,
+                documents,
+                prompt_path=prompt_config.get("inspector", "prompts/inspector.md"),
+            ),
         )
     dump_intermediate(dump_dir, "stage1.md", material)
     if not material:
@@ -301,21 +347,29 @@ def run_pipeline(
         return None
     logger.info("Stage 1 completed")
     with pipeline_stage("stage2-writer"):
-        draft = run_stage2_writer(
-            ai_client,
-            resolve_model(config, "stage2_model"),
-            material,
-            f"{start_dt:%Y-%m-%d}〜{end_dt:%Y-%m-%d}",
-            prompt_path=prompt_config.get("writer", "prompts/writer.md"),
+        draft = generate_stage(
+            config,
+            2,
+            lambda model: run_stage2_writer(
+                ai_client,
+                model,
+                material,
+                f"{start_dt:%Y-%m-%d}〜{end_dt:%Y-%m-%d}",
+                prompt_path=prompt_config.get("writer", "prompts/writer.md"),
+            ),
         )
     dump_intermediate(dump_dir, "stage2.md", draft)
     logger.info("Stage 2 completed")
     with pipeline_stage("stage3-editor"):
-        content = run_stage3_editor(
-            ai_client,
-            resolve_model(config, "stage3_model"),
-            draft,
-            prompt_path=prompt_config.get("editor", "prompts/editor.md"),
+        content = generate_stage(
+            config,
+            3,
+            lambda model: run_stage3_editor(
+                ai_client,
+                model,
+                draft,
+                prompt_path=prompt_config.get("editor", "prompts/editor.md"),
+            ),
         )
     dump_intermediate(dump_dir, "stage3.md", content)
     logger.info("Stage 3 completed")

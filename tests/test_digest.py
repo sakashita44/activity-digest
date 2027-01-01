@@ -6,10 +6,11 @@ import unittest
 from datetime import datetime
 from logging.handlers import BufferingHandler
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 from zoneinfo import ZoneInfo
 
 import httpx
+from google.genai.errors import ClientError, ServerError
 
 from activity_digest.ai import (
     render_prompt,
@@ -22,6 +23,7 @@ from activity_digest.app import (
     PipelineStageError,
     format_article_markdown,
     format_article_title,
+    generate_stage,
     get_target_range,
     load_config,
     publish_wordpress_draft,
@@ -219,6 +221,104 @@ class TestDigestPipeline(unittest.TestCase):
         with self.assertRaises(ValueError):
             run_stage3_editor(ai_responses("  "), "model", "草案")
         self.assertEqual(strip_code_fence("```markdown\n## 開発\n```"), "## 開発")
+
+    @patch("activity_digest.app.sleep")
+    def test_only_busy_stage_uses_fallback(self, sleep: MagicMock) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            config = {
+                **self.config,
+                "output_dir": directory,
+                "gemini": {
+                    "stage2_model": "writer",
+                    "fallback_models": ["writer", "backup"],
+                    "retry_count": 1,
+                    "retry_delay_seconds": 7,
+                },
+            }
+            events = [
+                github_event("10", "my-org/private-source", "2026-09-02T10:00:00Z")
+            ]
+            transport = httpx.MockTransport(
+                lambda req: httpx.Response(
+                    200,
+                    json=events
+                    if req.url.host == "api.github.com"
+                    else {"results": []},
+                )
+            )
+            client = MagicMock()
+            generate = client.models.generate_content
+            generate.side_effect = [
+                MagicMock(text="private material"),
+                ServerError(503, {"message": "private error"}),
+                ServerError(503, {"message": "private error"}),
+                MagicMock(text="private draft"),
+                MagicMock(text="private result"),
+            ]
+            with (
+                httpx.Client(transport=transport) as http,
+                patch("activity_digest.app.load_config", return_value=config),
+                self.assertLogs("activity-digest") as logs,
+            ):
+                result = run_pipeline(
+                    target_week="2026-W36",
+                    genai_client=client,
+                    http_client=http,
+                )
+            self.assertIsNotNone(result)
+            sleep.assert_called_once_with(7)
+            calls = generate.call_args_list
+            primary = resolve_model(config)
+            self.assertEqual(
+                [c.kwargs["model"] for c in calls],
+                [primary, "writer", "writer", "backup", primary],
+            )
+            self.assertEqual(len({c.kwargs["contents"] for c in calls[1:4]}), 1)
+            self.assertIn("backup", str(logs.output))
+            self.assertNotIn("private", str(logs.output))
+
+    def test_other_failures_never_switch_models(self) -> None:
+        for error in (
+            ClientError(401, {}),
+            ClientError(429, {}),
+            ServerError(500, {}),
+            TimeoutError(),
+        ):
+            with self.subTest(error=error):
+                generate = MagicMock(side_effect=error)
+                with self.assertRaises(type(error)):
+                    generate_stage(
+                        {"gemini": {"fallback_models": ["other"], "retry_count": 2}},
+                        1,
+                        generate,
+                    )
+                self.assertEqual(generate.call_count, 1)
+
+    def test_last_503_is_propagated_without_an_extra_wait(self) -> None:
+        generate = MagicMock(side_effect=ServerError(503, {}))
+        config = {
+            "gemini": {"stage1_model": "primary", "fallback_models": ["other", "other"]}
+        }
+        with (
+            patch("activity_digest.app.sleep") as sleep,
+            self.assertRaises(ServerError),
+        ):
+            generate_stage(config, 1, generate)
+        self.assertEqual(generate.call_args_list, [call("primary"), call("other")])
+        sleep.assert_not_called()
+
+    def test_invalid_retry_settings_fail_before_generation(self) -> None:
+        generate = MagicMock()
+        for key, value in (
+            ("retry_count", -1),
+            ("retry_count", True),
+            ("retry_delay_seconds", 0),
+            ("fallback_models", "model"),
+            ("fallback_models", [""]),
+        ):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                generate_stage({"gemini": {key: value}}, 1, generate)
+        generate.assert_not_called()
 
     def test_pipeline_runs_three_stages_and_writes_template_parts(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
